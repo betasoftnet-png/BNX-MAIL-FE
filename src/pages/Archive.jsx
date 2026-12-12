@@ -14,7 +14,7 @@ import { getTodayDateString } from "../utils/dateFilter";
 const Archive = ({ searchQuery }) => {
   const { t } = useTranslation();
   const { theme, readingPaneMode } = useTheme();
-  const { emails, loading, isRefreshing, fetchEmails, refreshEmails, handleToggleStar, handleMoveToTrash, handleUnarchive, handleSnooze, handleApplyLabel, matchesDateFilter } = useMail();
+  const { emails, loading, isRefreshing, fetchError, fetchEmails, refreshEmails, handleToggleStar, handleMoveToTrash, handleUnarchive, handleSnooze, handleApplyLabel, matchesDateFilter } = useMail();
 
   const [selectedEmailUid, setSelectedEmailUid] = useState(null);
   const [selectedEmailOverride, setSelectedEmailOverride] = useState(null);
@@ -465,7 +465,7 @@ const Archive = ({ searchQuery }) => {
 
   const listComponent = (
     <div className="flex-1 flex flex-col overflow-hidden">
-      {emails.length === 0 ? (
+      {emails.length === 0 && !fetchError ? (
         <div className="flex flex-col items-center justify-center min-h-[50vh] text-center px-4">
           <span className="text-5xl mb-3">📬</span>
           <p className="text-base font-semibold" style={{ color: theme.text }}>No archived emails</p>

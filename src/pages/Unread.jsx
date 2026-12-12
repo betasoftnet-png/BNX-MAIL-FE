@@ -15,7 +15,7 @@ const Unread = ({ searchQuery }) => {
   const navigate = useNavigate();
   const location = useLocation();
   const { theme, readingPaneMode } = useTheme();
-  const { emails, loading, isRefreshing, fetchEmails, refreshEmails, handleToggleStar, handleMoveToTrash, handleMarkRead, handleApplyLabel, handleArchive, handleUnarchive, handleSnooze, openCompose, matchesDateFilter, unreadCounts, isEmailRead } = useMail();
+  const { emails, loading, isRefreshing, fetchError, fetchEmails, refreshEmails, handleToggleStar, handleMoveToTrash, handleMarkRead, handleApplyLabel, handleArchive, handleUnarchive, handleSnooze, openCompose, matchesDateFilter, unreadCounts, isEmailRead } = useMail();
   const [selectedEmailUid, setSelectedEmailUid] = useState(null);
   const [selectedEmailOverride, setSelectedEmailOverride] = useState(null);
 
@@ -218,7 +218,7 @@ const Unread = ({ searchQuery }) => {
         <div className="flex flex-col items-center justify-center min-h-[50vh]">
           <p className="text-sm font-medium animate-pulse" style={{ color: theme.subText }}>Loading unread emails...</p>
         </div>
-      ) : visibleEmails.length === 0 ? (
+      ) : visibleEmails.length === 0 && !fetchError ? (
         <div className="flex flex-col items-center justify-center min-h-[50vh]">
           <MdMailOutline className="text-5xl mb-4 text-gray-300 dark:text-gray-600 opacity-55" />
           <p className="text-base font-semibold" style={{ color: theme.text }}>No unread messages</p>

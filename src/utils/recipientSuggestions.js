@@ -259,11 +259,26 @@ export const recordSentRecipient = (userEmail, recipientStr) => {
   saveStoredContacts(userEmail, updated);
 };
 
+const contactSyncInFlight = new Map();
+const contactSyncLastAt = new Map();
+const CONTACT_SYNC_TTL_MS = 60000;
+
 export const fetchAndSyncContacts = async (userEmail, mailAPI, connectionAPI) => {
   if (!userEmail || !mailAPI) return getStoredContacts(userEmail);
   const myEmail = userEmail.trim().toLowerCase();
   const stored = getStoredContacts(myEmail);
-  const contactsMap = new Map(stored.map(c => [c.email, c]));
+
+  const lastAt = contactSyncLastAt.get(myEmail) || 0;
+  if (stored.length > 0 && Date.now() - lastAt < CONTACT_SYNC_TTL_MS) {
+    return stored;
+  }
+
+  if (contactSyncInFlight.has(myEmail)) {
+    return contactSyncInFlight.get(myEmail);
+  }
+
+  const runSync = async () => {
+    const contactsMap = new Map(stored.map(c => [c.email, c]));
 
   try {
     const promises = [
@@ -375,13 +390,24 @@ export const fetchAndSyncContacts = async (userEmail, mailAPI, connectionAPI) =>
       });
     }
 
-    const merged = Array.from(contactsMap.values());
-    saveStoredContacts(myEmail, merged);
-    return merged;
-  } catch (err) {
-    console.warn("Failed to sync recipient history in background:", err);
-    return Array.from(contactsMap.values());
-  }
+      const merged = Array.from(contactsMap.values());
+      saveStoredContacts(myEmail, merged);
+      contactSyncLastAt.set(myEmail, Date.now());
+      return merged;
+    } catch (err) {
+      console.warn("Failed to sync recipient history in background:", err);
+      return Array.from(contactsMap.values());
+    }
+  };
+
+  let syncPromise = null;
+  syncPromise = runSync().finally(() => {
+    if (syncPromise && contactSyncInFlight.get(myEmail) === syncPromise) {
+      contactSyncInFlight.delete(myEmail);
+    }
+  });
+  contactSyncInFlight.set(myEmail, syncPromise);
+  return syncPromise;
 };
 
 export const getActiveRecipientQuery = (inputValue) => {

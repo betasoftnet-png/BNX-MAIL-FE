@@ -128,18 +128,20 @@ export const SocketProvider = ({ children }) => {
                 if (fetchEmails) {
                     fetchEmails(activeFolder, true);
                 }
-                if (fetchEmailsSilently) {
-                    if (activeFolder !== 'inbox') fetchEmailsSilently('inbox');
-                    if (activeFolder !== 'unread') fetchEmailsSilently('unread');
-                }
                 break;
             case 'send_progress':
                 if (data.status === 'completed') {
                     // "Message sent" toast is shown immediately after send action; suppress duplicate toast here
-                    if (fetchEmails) fetchEmails(undefined, true);
-                    if (fetchEmailsSilently) {
-                        fetchEmailsSilently('sent');
-                        fetchEmailsSilently('drafts');
+                    const sendActiveFolder = (currentFolder || 'inbox').toLowerCase();
+                    if (invalidateCache) {
+                        invalidateCache('sent');
+                        invalidateCache('draft');
+                        invalidateCache('drafts');
+                        invalidateCache('allmail');
+                        invalidateCache('all-mail');
+                    }
+                    if (fetchEmails && ['sent', 'draft', 'drafts', 'all-mail', 'allmail'].includes(sendActiveFolder)) {
+                        fetchEmails(sendActiveFolder, true);
                     }
                 } else if (data.status === 'failed') {
                     toast.error('Failed to send email');

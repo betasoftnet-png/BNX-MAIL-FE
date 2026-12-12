@@ -19,7 +19,7 @@ const AllMail = ({ searchQuery }) => {
   const navigate = useNavigate();
   const { labelId } = useParams();
   const { theme, readingPaneMode } = useTheme();
-  const { emails, loading, isRefreshing, fetchEmails, refreshEmails, fetchLabelEmails, handleToggleStar, handleMoveToTrash, handleMarkRead, handleApplyLabel, handleSnooze, labels, currentFolder, handleArchive, handleUnarchive, openCompose, matchesDateFilter } = useMail();
+  const { emails, loading, isRefreshing, fetchError, fetchEmails, refreshEmails, fetchLabelEmails, handleToggleStar, handleMoveToTrash, handleMarkRead, handleApplyLabel, handleSnooze, labels, currentFolder, handleArchive, handleUnarchive, openCompose, matchesDateFilter } = useMail();
   const [selectedEmailUid, setSelectedEmailUid] = useState(null);
   const [selectedEmailOverride, setSelectedEmailOverride] = useState(null);
 
@@ -528,7 +528,7 @@ const AllMail = ({ searchQuery }) => {
 
   const listComponent = (
     <div className="flex-1 flex flex-col overflow-hidden">
-      {uniqueEmails.length === 0 ? (
+      {uniqueEmails.length === 0 && !fetchError ? (
               <div className="flex flex-col items-center justify-center min-h-[50vh] opacity-85">
                 <MdMail className="text-5xl mb-4 text-gray-300 dark:text-gray-600 drop-shadow-sm" />
                 <p className="text-base font-semibold text-gray-500 dark:text-gray-400">No emails found</p>

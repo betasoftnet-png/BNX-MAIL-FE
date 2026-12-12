@@ -457,6 +457,49 @@ const saveStoredUnreadUids = (email, set) => {
     } catch { }
 };
 
+const FOLDER_CACHE_FRESH_MS = 15000;
+
+const normalizeFolderKeyForDedup = (folderKey = '') => {
+    const k = String(folderKey || '').toLowerCase();
+    if (k === 'drafts') return 'draft';
+    if (k === 'allmail') return 'all-mail';
+    if (k === 'allinbox') return 'all-inbox';
+    return k;
+};
+
+const createCancelError = (message = 'canceled') => {
+    const err = new Error(message);
+    err.name = 'CanceledError';
+    err.code = 'ERR_CANCELED';
+    return err;
+};
+
+const formatMailFetchError = (error, fallbackMsg = 'Failed to load emails') => {
+    if (!error) return fallbackMsg;
+    const code = String(error?.code || '').toUpperCase();
+    const msg = String(error?.message || '');
+    if (code === 'ERR_NETWORK_OFFLINE') {
+        return 'You appear to be offline. Please check your connection and retry.';
+    }
+    if (
+        !error.response &&
+        (
+            code === 'ERR_NETWORK' ||
+            code === 'ECONNRESET' ||
+            msg.includes('Network Error') ||
+            msg.includes('Failed to fetch') ||
+            msg.includes('ERR_HTTP2_PING_FAILED') ||
+            msg.includes('ERR_HTTP2_PROTOCOL_ERROR')
+        )
+    ) {
+        return 'Temporary connection issue while loading messages. Please retry.';
+    }
+    if (code === 'ECONNABORTED' || code === 'ETIMEDOUT' || msg.toLowerCase().includes('timeout')) {
+        return 'Server took too long to respond. Please retry.';
+    }
+    return error?.response?.data?.message || msg || fallbackMsg;
+};
+
 const sortEmailsByDateDesc = (list) => {
     if (!Array.isArray(list)) return list;
     return list.sort((a, b) => {
@@ -590,6 +633,7 @@ export const MailProvider = ({ children }) => {
     const silentFetchInFlight = useRef(new Set());
     const activeFetchInFlight = useRef(new Map());
     const folderFetchSeqRef = useRef(new Map());
+    const folderFetchedAtRef = useRef(new Map());
     const activeFolderAbortControllerRef = useRef(null);
     const silentFetchAbortControllersRef = useRef(new Map());
     const activeExplicitFetchIdRef = useRef(0);
@@ -608,6 +652,14 @@ export const MailProvider = ({ children }) => {
                 folderMutationVersionRef.current.set('draft', (folderMutationVersionRef.current.get('draft') || 0) + 1);
             } else if (key === 'draft') {
                 folderMutationVersionRef.current.set('drafts', (folderMutationVersionRef.current.get('drafts') || 0) + 1);
+            }
+            const clearKeys = [key];
+            if (key === 'draft' || key === 'drafts') clearKeys.push('draft', 'drafts');
+            if (key === 'all-mail' || key === 'allmail') clearKeys.push('all-mail', 'allmail');
+            for (const fKey of Array.from(folderFetchedAtRef.current.keys())) {
+                if (clearKeys.some(ck => fKey.includes(`_${ck}_`))) {
+                    folderFetchedAtRef.current.delete(fKey);
+                }
             }
         });
     }, []);
@@ -631,6 +683,14 @@ export const MailProvider = ({ children }) => {
         const folderKey = folder.toLowerCase();
         delete pagesCache.current[folderKey];
         delete pagesCache.current[`${folderKey}_total`];
+        const aliasKeys = [folderKey];
+        if (folderKey === 'draft' || folderKey === 'drafts') aliasKeys.push('draft', 'drafts');
+        if (folderKey === 'all-mail' || folderKey === 'allmail') aliasKeys.push('all-mail', 'allmail');
+        for (const fKey of Array.from(folderFetchedAtRef.current.keys())) {
+            if (aliasKeys.some(ak => fKey.includes(`_${ak}_`))) {
+                folderFetchedAtRef.current.delete(fKey);
+            }
+        }
         if (folderKey === 'scheduled' && typeof window !== 'undefined') {
             delete window.__bnx_scheduled_cache;
         }
@@ -669,53 +729,58 @@ export const MailProvider = ({ children }) => {
     }, [user?.email]);
 
     // Reset folder page caches, emails, and loading/error states strictly when active account identity changes
+    const prevActiveUserKeyRef = useRef(activeUserKey);
     useEffect(() => {
-        pagesCache.current = {};
-        recentlyArchivedRef.current.clear();
-        recentlyUnarchivedRef.current.clear();
-        folderMutationVersionRef.current.clear();
-        archiveOpQueuesRef.current.clear();
-        confirmedServerUidRef.current.clear();
-        reconcileInFlightRef.current.clear();
-        silentFetchInFlight.current.clear();
-        activeFetchInFlight.current.clear();
-        folderFetchSeqRef.current.clear();
-        activeExplicitFetchIdRef.current += 1;
-        if (activeFolderAbortControllerRef.current) {
-            try { activeFolderAbortControllerRef.current.abort(); } catch { }
-            activeFolderAbortControllerRef.current = null;
+        if (prevActiveUserKeyRef.current !== activeUserKey) {
+            prevActiveUserKeyRef.current = activeUserKey;
+            pagesCache.current = {};
+            recentlyArchivedRef.current.clear();
+            recentlyUnarchivedRef.current.clear();
+            folderMutationVersionRef.current.clear();
+            archiveOpQueuesRef.current.clear();
+            confirmedServerUidRef.current.clear();
+            reconcileInFlightRef.current.clear();
+            silentFetchInFlight.current.clear();
+            activeFetchInFlight.current.clear();
+            folderFetchSeqRef.current.clear();
+            folderFetchedAtRef.current.clear();
+            activeExplicitFetchIdRef.current += 1;
+            if (activeFolderAbortControllerRef.current) {
+                try { activeFolderAbortControllerRef.current.abort(); } catch { }
+                activeFolderAbortControllerRef.current = null;
+            }
+            silentFetchAbortControllersRef.current.forEach((ctrl) => {
+                try { ctrl.abort(); } catch { }
+            });
+            silentFetchAbortControllersRef.current.clear();
+            if (typeof window !== 'undefined') {
+                delete window.__bnx_scheduled_cache;
+            }
+            if (undoCountdownTimerRef.current) {
+                clearInterval(undoCountdownTimerRef.current);
+                undoCountdownTimerRef.current = null;
+            }
+            pendingUndoDeleteRef.current = null;
+            setPendingUndoDelete(null);
+            invalidateCache('all-inbox');
+            invalidateCache('allinbox');
+            invalidateCache('inbox');
+            setEmails([]);
+            setTotalEmails(0);
+            setLabels([]);
+            setFetchError(null);
+            setLoading(false);
+            setIsRefreshing(false);
+            isRefreshingRef.current = false;
+            setUnreadCounts({
+                inbox: 0,
+                unread: 0,
+                spam: 0,
+                trash: 0,
+                important: 0,
+                snoozed: getActiveSnoozedCount(userRef.current?.email)
+            });
         }
-        silentFetchAbortControllersRef.current.forEach((ctrl) => {
-            try { ctrl.abort(); } catch { }
-        });
-        silentFetchAbortControllersRef.current.clear();
-        if (typeof window !== 'undefined') {
-            delete window.__bnx_scheduled_cache;
-        }
-        if (undoCountdownTimerRef.current) {
-            clearInterval(undoCountdownTimerRef.current);
-            undoCountdownTimerRef.current = null;
-        }
-        pendingUndoDeleteRef.current = null;
-        setPendingUndoDelete(null);
-        invalidateCache('all-inbox');
-        invalidateCache('allinbox');
-        invalidateCache('inbox');
-        setEmails([]);
-        setTotalEmails(0);
-        setLabels([]);
-        setFetchError(null);
-        setLoading(false);
-        setIsRefreshing(false);
-        isRefreshingRef.current = false;
-        setUnreadCounts({
-            inbox: 0,
-            unread: 0,
-            spam: 0,
-            trash: 0,
-            important: 0,
-            snoozed: getActiveSnoozedCount(userRef.current?.email)
-        });
 
         return () => {
             if (activeFolderAbortControllerRef.current) {
@@ -732,8 +797,11 @@ export const MailProvider = ({ children }) => {
     // Invalidate cached pages whenever items-per-page limit changes so page sizes remain consistent
     useEffect(() => {
         pagesCache.current = {};
+        folderFetchedAtRef.current.clear();
     }, [limit]);
     const [labels, setLabels] = useState([]);
+    const labelsRef = useRef(labels);
+    labelsRef.current = labels;
     const [totalEmails, setTotalEmails] = useState(0);
     const [pendingUndoDelete, setPendingUndoDelete] = useState(null);
     const pendingUndoDeleteRef = useRef(null);
@@ -1091,14 +1159,18 @@ export const MailProvider = ({ children }) => {
         currentFolderRef.current = currentFolder;
     }, [currentFolder]);
 
+    const fetchEmailsSilentlyRef = useRef(null);
+
     const fetchLabelEmails = useCallback(async (labelId, silent = false, page = null, force = false) => {
+        const cacheKey = `label-${labelId}`;
         const folderKey = `label-${String(labelId).toLowerCase()}`;
-        const isFolderChange = currentFolderRef.current !== `label-${labelId}`;
+        const prevFolder = currentFolderRef.current || '';
+        const prevPage = currentPageRef.current || 1;
+        const isFolderChange = prevFolder.toLowerCase() !== folderKey;
         const targetPage = isFolderChange
             ? (page !== null && page !== undefined ? page : 1)
             : (page !== null && page !== undefined ? page : currentPageRef.current);
 
-        updateCurrentPage(targetPage);
         const activeUser = userRef.current;
         if (!activeUser || isAuthRoute() || isSessionInvalidated()) {
             setLoading(false);
@@ -1110,11 +1182,55 @@ export const MailProvider = ({ children }) => {
         }
         const startedGen = getSessionGeneration();
         const startedEmail = normalizeEmailKey(activeUser?.email || getActiveEmail());
+        const reqKey = `${startedEmail}_${folderKey}_${targetPage}_${limit}`;
+
+        if (force) {
+            setIsRefreshing(true);
+            isRefreshingRef.current = true;
+            const existingSilentCtrl = silentFetchAbortControllersRef.current.get(`${startedEmail}_${folderKey}_${targetPage}`);
+            if (existingSilentCtrl) {
+                try { existingSilentCtrl.abort(); } catch { }
+            }
+        } else if (!silent && pagesCache.current[cacheKey] && pagesCache.current[cacheKey][targetPage]) {
+            if (activeFolderAbortControllerRef.current) {
+                try { activeFolderAbortControllerRef.current.abort(); } catch { }
+                activeFolderAbortControllerRef.current = null;
+            }
+            updateCurrentPage(targetPage);
+            const cachedList = pagesCache.current[cacheKey][targetPage];
+            const cachedTotal = pagesCache.current[`${cacheKey}_total`] ?? cachedList.length;
+            emailsRef.current = cachedList;
+            setEmails(cachedList);
+            setTotalEmails(cachedTotal);
+            setFetchError(null);
+            setCurrentFolder(cacheKey);
+            currentFolderRef.current = cacheKey;
+            setLoading(false);
+            const lastFetchedAt = folderFetchedAtRef.current.get(reqKey) || 0;
+            if (Date.now() - lastFetchedAt >= FOLDER_CACHE_FRESH_MS) {
+                fetchEmailsSilentlyRef.current?.(cacheKey, targetPage);
+            }
+            return;
+        }
+
+        if (!force && activeFetchInFlight.current.has(reqKey)) {
+            return activeFetchInFlight.current.get(reqKey);
+        }
+
+        updateCurrentPage(targetPage);
+
         let requestController = null;
         let explicitFetchId = null;
         if (!silent || force) {
             if (activeFolderAbortControllerRef.current) {
                 try { activeFolderAbortControllerRef.current.abort(); } catch { }
+            }
+            if (isFolderChange) {
+                silentFetchAbortControllersRef.current.forEach((ctrl, sKey) => {
+                    if (!sKey.includes(`_${folderKey}_`)) {
+                        try { ctrl.abort(); } catch { }
+                    }
+                });
             }
             requestController = typeof AbortController !== 'undefined' ? new AbortController() : null;
             activeFolderAbortControllerRef.current = requestController;
@@ -1122,123 +1238,140 @@ export const MailProvider = ({ children }) => {
             setLoading(true);
             setFetchError(null);
         }
-        if (force) {
-            setIsRefreshing(true);
-            isRefreshingRef.current = true;
-        }
         // Only clear if the folder actually changed to avoid flashing on auto-polling/refresh
-        setEmails(prev => (currentFolderRef.current === `label-${labelId}` ? prev : []));
-        setCurrentFolder(`label-${labelId}`);
-        currentFolderRef.current = `label-${labelId}`;
-        try {
-            // Fetching all emails for a specific label
-            // Endpoint follows the pattern /api/mail/labels/{id}
-            const res = await api.get(
-                `${API_ENDPOINTS.MAIL.LABELS}/${labelId}?page=${targetPage}&limit=${limit}`,
-                requestController ? { signal: requestController.signal } : {}
-            );
-            if (getSessionGeneration() !== startedGen || normalizeEmailKey(getActiveEmail()) !== startedEmail) {
-                return;
-            }
-            if (res.data?.success) {
-                setFetchError(null);
-                const data = res.data.data;
-                const totalCount = data.totalCount || 0;
-                setTotalEmails(totalCount);
+        if (isFolderChange) {
+            emailsRef.current = [];
+            setEmails([]);
+            setTotalEmails(0);
+        }
+        setCurrentFolder(cacheKey);
+        currentFolderRef.current = cacheKey;
 
-                const totalPages = Math.max(1, Math.ceil(totalCount / limit));
-                if (targetPage > totalPages) {
-                    const validPage = totalPages;
-                    updateCurrentPage(validPage);
-                    if (validPage !== targetPage) {
-                        fetchLabelEmails(labelId, silent, validPage, force);
-                        return;
-                    }
+        const runLabelFetch = async () => {
+            try {
+                // Fetching all emails for a specific label
+                // Endpoint follows the pattern /api/mail/labels/{id}
+                const res = await api.get(
+                    `${API_ENDPOINTS.MAIL.LABELS}/${labelId}?page=${targetPage}&limit=${limit}`,
+                    requestController ? { signal: requestController.signal } : {}
+                );
+                if (getSessionGeneration() !== startedGen || normalizeEmailKey(getActiveEmail()) !== startedEmail) {
+                    return;
                 }
+                if (res.data?.success) {
+                    setFetchError(null);
+                    folderFetchedAtRef.current.set(reqKey, Date.now());
+                    const data = res.data.data;
+                    const totalCount = data.totalCount || 0;
+                    setTotalEmails(totalCount);
 
-                const customLabelTarget = (labels || []).find(l => String(l.id) === String(labelId)) || { id: labelId, name: `label-${labelId}` };
-                const rawEmails = data.emails || (Array.isArray(data) ? data : []);
-                const normalizedEmails = rawEmails.map(m => {
-                    const uidStr = String(m.uid ?? m.id ?? '');
-                    const f = m.folderName || `label-${labelId}`;
-                    const isStarred = isEmailStarred(uidStr, f, m);
-                    const isMarkedRead = readUidsRef.current ? readUidsRef.current.has(uidStr) : false;
-                    const isMarkedUnread = unreadUidsRef.current ? unreadUidsRef.current.has(uidStr) : false;
-                    const isRead = !isMarkedUnread && (isMarkedRead || (m.isRead !== undefined ? Boolean(m.isRead) : (m.read !== undefined ? Boolean(m.read) : false)));
-
-                    // Ensure the target label is attached
-                    let emailLabels = Array.isArray(m.labels) ? [...m.labels] : [];
-                    if (customLabelTarget) {
-                        const hasTarget = emailLabels.some(l => matchesLabelIdentity(l, customLabelTarget) || String(l?.id ?? l) === String(labelId));
-                        if (!hasTarget) {
-                            emailLabels.push(customLabelTarget);
+                    const totalPages = Math.max(1, Math.ceil(totalCount / limit));
+                    if (targetPage > totalPages) {
+                        const validPage = totalPages;
+                        updateCurrentPage(validPage);
+                        if (validPage !== targetPage) {
+                            return await fetchLabelEmails(labelId, silent, validPage, force);
                         }
                     }
 
-                    return {
-                        ...m,
-                        labels: emailLabels,
-                        isRead,
-                        read: isRead,
-                        starred: isStarred,
-                        isStarred: isStarred
-                    };
-                }).filter(m => {
-                    const isTrash = m.folderName?.toLowerCase() === 'trash' || m.folderName?.toLowerCase() === 'deleted' || m.isTrash === true || m.isDeleted === true || m.deleted === true;
-                    if (isTrash) return false;
-                    return true;
-                });
+                    const customLabelTarget = (labelsRef.current || []).find(l => String(l.id) === String(labelId)) || { id: labelId, name: `label-${labelId}` };
+                    const rawEmails = data.emails || (Array.isArray(data) ? data : []);
+                    const normalizedEmails = rawEmails.map(m => {
+                        const uidStr = String(m.uid ?? m.id ?? '');
+                        const f = m.folderName || `label-${labelId}`;
+                        const isStarred = isEmailStarred(uidStr, f, m);
+                        const isMarkedRead = readUidsRef.current ? readUidsRef.current.has(uidStr) : false;
+                        const isMarkedUnread = unreadUidsRef.current ? unreadUidsRef.current.has(uidStr) : false;
+                        const isRead = !isMarkedUnread && (isMarkedRead || (m.isRead !== undefined ? Boolean(m.isRead) : (m.read !== undefined ? Boolean(m.read) : false)));
 
-                normalizedEmails.sort((a, b) => {
-                    const dateA = new Date(a.date || a.receivedDate || a.sentDate || 0);
-                    const dateB = new Date(b.date || b.receivedDate || b.sentDate || 0);
-                    return dateB - dateA;
-                });
+                        // Ensure the target label is attached
+                        let emailLabels = Array.isArray(m.labels) ? [...m.labels] : [];
+                        if (customLabelTarget) {
+                            const hasTarget = emailLabels.some(l => matchesLabelIdentity(l, customLabelTarget) || String(l?.id ?? l) === String(labelId));
+                            if (!hasTarget) {
+                                emailLabels.push(customLabelTarget);
+                            }
+                        }
 
-                const finalEmails = attachStoredSystemLabels(normalizedEmails);
-                // Cache the page for instant tab/folder switching
-                const cacheKey = `label-${labelId}`;
-                if (!pagesCache.current[cacheKey]) pagesCache.current[cacheKey] = {};
-                pagesCache.current[cacheKey][targetPage] = finalEmails;
-                pagesCache.current[`${cacheKey}_total`] = Math.max(totalCount, finalEmails.length);
+                        return {
+                            ...m,
+                            labels: emailLabels,
+                            isRead,
+                            read: isRead,
+                            starred: isStarred,
+                            isStarred: isStarred
+                        };
+                    }).filter(m => {
+                        const isTrash = m.folderName?.toLowerCase() === 'trash' || m.folderName?.toLowerCase() === 'deleted' || m.isTrash === true || m.isDeleted === true || m.deleted === true;
+                        if (isTrash) return false;
+                        return true;
+                    });
 
-                setEmails(finalEmails);
-            }
-        } catch (error) {
-            if (error?.name === 'CanceledError' || error?.code === 'ERR_CANCELED' || error?.message === 'canceled' || getSessionGeneration() !== startedGen) {
-                return;
-            }
-            const msg = error?.response?.data?.message || error?.message || 'Failed to load labeled emails';
-            setFetchError(msg);
-            if (isMailboxAuthError(error)) {
-                toast.error(msg, { id: 'bnx-mailbox-auth-error' });
-            } else if (!isSessionInvalidated() && !isTerminalAuthError(error) && error?.response?.status !== 401) {
-                console.error('Failed to fetch label emails:', error);
-                if (!silent) toast.error(msg);
-            }
-        } finally {
-            if (!silent || force) {
-                if (activeExplicitFetchIdRef.current === explicitFetchId) {
-                    if (force) {
-                        setIsRefreshing(false);
-                        isRefreshingRef.current = false;
-                    }
-                    setLoading(false);
-                    if (activeFolderAbortControllerRef.current === requestController) {
-                        activeFolderAbortControllerRef.current = null;
+                    normalizedEmails.sort((a, b) => {
+                        const dateA = new Date(a.date || a.receivedDate || a.sentDate || 0);
+                        const dateB = new Date(b.date || b.receivedDate || b.sentDate || 0);
+                        return dateB - dateA;
+                    });
+
+                    const finalEmails = attachStoredSystemLabels(normalizedEmails);
+                    // Cache the page for instant tab/folder switching
+                    if (!pagesCache.current[cacheKey]) pagesCache.current[cacheKey] = {};
+                    pagesCache.current[cacheKey][targetPage] = finalEmails;
+                    pagesCache.current[`${cacheKey}_total`] = Math.max(totalCount, finalEmails.length);
+
+                    emailsRef.current = finalEmails;
+                    setEmails(finalEmails);
+                }
+            } catch (error) {
+                if (error?.name === 'CanceledError' || error?.code === 'ERR_CANCELED' || error?.message === 'canceled' || getSessionGeneration() !== startedGen) {
+                    return;
+                }
+                if (!isFolderChange && !silent && !force && targetPage !== prevPage && !pagesCache.current[cacheKey]?.[targetPage]) {
+                    updateCurrentPage(prevPage);
+                }
+                const msg = formatMailFetchError(error, 'Failed to load labeled emails');
+                if (emailsRef.current.length === 0) {
+                    setFetchError(msg);
+                }
+                if (isMailboxAuthError(error)) {
+                    toast.error(msg, { id: 'bnx-mailbox-auth-error' });
+                } else if (!isSessionInvalidated() && !isTerminalAuthError(error) && error?.response?.status !== 401) {
+                    console.error('Failed to fetch label emails:', error);
+                    if (!silent) toast.error(msg, { id: `mail-fetch-err-${folderKey}` });
+                }
+            } finally {
+                if (!silent || force) {
+                    if (activeExplicitFetchIdRef.current === explicitFetchId) {
+                        if (force) {
+                            setIsRefreshing(false);
+                            isRefreshingRef.current = false;
+                        }
+                        setLoading(false);
+                        if (activeFolderAbortControllerRef.current === requestController) {
+                            activeFolderAbortControllerRef.current = null;
+                        }
                     }
                 }
             }
-        }
-    }, [activeUserKey, limit, updateCurrentPage]);
+        };
 
-    const getStarredWithDrafts = useCallback(async (targetPage = 1, pageLimit = limit, force = false) => {
+        let fetchPromise = null;
+        fetchPromise = runLabelFetch().finally(() => {
+            if (fetchPromise && activeFetchInFlight.current.get(reqKey) === fetchPromise) {
+                activeFetchInFlight.current.delete(reqKey);
+            }
+        });
+        activeFetchInFlight.current.set(reqKey, fetchPromise);
+        return fetchPromise;
+    }, [activeUserKey, limit, updateCurrentPage, isEmailStarred, attachStoredSystemLabels]);
+
+    const getStarredWithDrafts = useCallback(async (targetPage = 1, pageLimit = limit, force = false, reqConfig = {}) => {
         let apiEmails = [];
         let apiTotalCount = 0;
         let apiSuccess = false;
 
         try {
-            const apiRes = await mailAPI.getStarred(targetPage, pageLimit);
+            const apiRes = await mailAPI.getStarred(targetPage, pageLimit, reqConfig);
             if (apiRes?.data?.success && apiRes.data.data) {
                 const dataObj = apiRes.data.data;
                 apiEmails = Array.isArray(dataObj) ? dataObj : (dataObj.emails || []);
@@ -1246,6 +1379,9 @@ export const MailProvider = ({ children }) => {
                 apiSuccess = true;
             }
         } catch (err) {
+            if (err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED' || err?.message === 'canceled') {
+                throw err;
+            }
             console.warn('[Starred] Backend mailAPI.getStarred failed:', err?.message || err);
             if (force) {
                 throw err;
@@ -1329,8 +1465,11 @@ export const MailProvider = ({ children }) => {
         };
     }, [user?.email, limit]);
 
-    const fetchAllPages = useCallback(async (fetchPageFn, pageSize = 200) => {
-        const firstRes = await fetchPageFn(1, pageSize);
+    const fetchAllPages = useCallback(async (fetchPageFn, pageSize = 200, signal = null) => {
+        if (signal?.aborted) throw createCancelError('canceled');
+        const reqCfg = signal ? { signal } : {};
+        const firstRes = await fetchPageFn(1, pageSize, reqCfg);
+        if (signal?.aborted) throw createCancelError('canceled');
         if (!firstRes?.data?.success) {
             return { success: false, emails: [], totalCount: 0, unreadCount: 0 };
         }
@@ -1352,9 +1491,13 @@ export const MailProvider = ({ children }) => {
 
         const BATCH_SIZE = 4;
         for (let i = 0; i < remainingPages.length; i += BATCH_SIZE) {
+            if (signal?.aborted) throw createCancelError('canceled');
             const slice = remainingPages.slice(i, i + BATCH_SIZE);
             const batchResults = await Promise.all(
-                slice.map(p => fetchPageFn(p, pageSize).catch(() => null))
+                slice.map(p => fetchPageFn(p, pageSize, reqCfg).catch((err) => {
+                    if (err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED') throw err;
+                    return null;
+                }))
             );
             for (const r of batchResults) {
                 if (r?.data?.success) {
@@ -1368,7 +1511,8 @@ export const MailProvider = ({ children }) => {
         return { success: true, emails: collected, totalCount: Math.max(totalCount, collected.length), unreadCount };
     }, []);
 
-    const fetchAllInboxEmails = useCallback(async (targetPage = 1, pageLimit = limit) => {
+    const fetchAllInboxEmails = useCallback(async (targetPage = 1, pageLimit = limit, reqConfig = {}) => {
+        const signal = reqConfig?.signal || null;
         const activeUser = userRef.current;
         // Personal accounts or unauthorized users must never access or fetch All Inbox
         if (!canAccessAllInbox(activeUser)) {
@@ -1403,10 +1547,13 @@ export const MailProvider = ({ children }) => {
             const token = sessionObj?.accessToken;
             if (!token) return [];
             try {
-                const paged = await fetchAllPages((p, l) =>
-                    api.get(`${API_ENDPOINTS.MAIL.INBOX}?page=${p}&limit=${l}`, {
+                const paged = await fetchAllPages(
+                    (p, l, cfg) => api.get(`${API_ENDPOINTS.MAIL.INBOX}?page=${p}&limit=${l}`, {
+                        ...(cfg || {}),
                         headers: { Authorization: `Bearer ${token}` }
-                    })
+                    }),
+                    200,
+                    signal
                 );
                 if (paged.success) {
                     return paged.emails.map(e => ({
@@ -1415,6 +1562,7 @@ export const MailProvider = ({ children }) => {
                     }));
                 }
             } catch (err) {
+                if (err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED') throw err;
                 console.error(`Failed to fetch all-inbox for ${email}:`, err);
             }
             return [];
@@ -1425,7 +1573,7 @@ export const MailProvider = ({ children }) => {
         if (!isCurrentFetched && currentEmail) {
             fetchPromises.push((async () => {
                 try {
-                    const paged = await fetchAllPages((p, l) => mailAPI.getInbox(p, l));
+                    const paged = await fetchAllPages((p, l, cfg) => mailAPI.getInbox(p, l, cfg), 200, signal);
                     if (paged.success) {
                         return paged.emails.map(e => ({
                             ...e,
@@ -1433,6 +1581,7 @@ export const MailProvider = ({ children }) => {
                         }));
                     }
                 } catch (err) {
+                    if (err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED') throw err;
                     console.error("Failed to fetch fallback inbox for all-inbox:", err);
                 }
                 return [];
@@ -1444,7 +1593,7 @@ export const MailProvider = ({ children }) => {
 
         if (allEmails.length === 0 && isCurrentFetched) {
             try {
-                const paged = await fetchAllPages((p, l) => mailAPI.getInbox(p, l));
+                const paged = await fetchAllPages((p, l, cfg) => mailAPI.getInbox(p, l, cfg), 200, signal);
                 if (paged.success) {
                     allEmails = paged.emails.map(e => ({
                         ...e,
@@ -1452,6 +1601,7 @@ export const MailProvider = ({ children }) => {
                     }));
                 }
             } catch (err) {
+                if (err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED') throw err;
                 console.error("Failed to fetch fallback inbox for all-inbox:", err);
             }
         }
@@ -1486,48 +1636,57 @@ export const MailProvider = ({ children }) => {
         };
     }, [activeUserKey, limit, fetchAllPages]);
 
-    const fetchAllMailEmails = useCallback(async (targetPage = 1, pageLimit = limit) => {
+    const fetchAllMailEmails = useCallback(async (targetPage = 1, pageLimit = limit, reqConfig = {}) => {
+        const signal = reqConfig?.signal || null;
+        if (signal?.aborted) throw createCancelError('canceled');
         const startedGen = getSessionGeneration();
-        const startedEmail = normalizeEmailKey(user?.email || getActiveEmail());
+        const startedEmail = normalizeEmailKey(userRef.current?.email || getActiveEmail());
         let mergedEmails = [];
 
         // Fetch retained core folders (/all-mail covers Inbox, Sent, Drafts, Archive, Snoozed)
         // AND always fetch Spam, Starred, Important, Scheduled, and Custom Labels across all pages in parallel
-        const allMailPromise = fetchAllPages((p, l) => mailAPI.getAllMail(p, l), 200)
+        const allMailPromise = fetchAllPages((p, l, cfg) => mailAPI.getAllMail(p, l, cfg), 200, signal)
             .catch(err => {
+                if (err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED') throw err;
                 console.warn('[AllMail] /api/mail/all-mail unavailable, falling back to per-folder full pagination:', err?.message || err);
-                return { success: false, emails: [] };
+                return { success: false, emails: [], error: err };
             });
 
-        const spamPromise = fetchAllPages((p, l) => mailAPI.getSpam(p, l), 200)
+        const spamPromise = fetchAllPages((p, l, cfg) => mailAPI.getSpam(p, l, cfg), 200, signal)
             .catch(err => {
+                if (err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED') throw err;
                 console.warn('[AllMail] Failed to fetch Spam emails:', err?.message || err);
                 return { success: false, emails: [] };
             });
 
-        const starredPromise = fetchAllPages((p, l) => mailAPI.getStarred(p, l), 200)
+        const starredPromise = fetchAllPages((p, l, cfg) => mailAPI.getStarred(p, l, cfg), 200, signal)
             .catch(err => {
+                if (err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED') throw err;
                 console.warn('[AllMail] Failed to fetch Starred emails:', err?.message || err);
                 return { success: false, emails: [] };
             });
 
-        const importantPromise = fetchAllPages((p, l) => mailAPI.getImportant(p, l), 200)
+        const importantPromise = fetchAllPages((p, l, cfg) => mailAPI.getImportant(p, l, cfg), 200, signal)
             .catch(err => {
+                if (err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED') throw err;
                 console.warn('[AllMail] Failed to fetch Important emails:', err?.message || err);
                 return { success: false, emails: [] };
             });
 
-        const scheduledPromise = mailAPI.getScheduled()
+        const scheduledPromise = mailAPI.getScheduled(signal ? { signal } : {})
             .catch(err => {
+                if (err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED') throw err;
                 console.warn('[AllMail] Failed to fetch Scheduled emails:', err?.message || err);
                 return null;
             });
 
-        const labelsListPromise = (Array.isArray(labels) && labels.length > 0)
-            ? Promise.resolve(labels)
-            : mailAPI.getLabels()
+        const currentLabels = labelsRef.current;
+        const labelsListPromise = (Array.isArray(currentLabels) && currentLabels.length > 0)
+            ? Promise.resolve(currentLabels)
+            : mailAPI.getLabels(signal ? { signal } : {})
                 .then(r => (r?.data?.success ? (r.data.data || []) : []))
                 .catch(err => {
+                    if (err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED') throw err;
                     console.warn('[AllMail] Failed to fetch custom labels list:', err?.message || err);
                     return [];
                 });
@@ -1547,6 +1706,8 @@ export const MailProvider = ({ children }) => {
             scheduledPromise,
             labelsListPromise
         ]);
+
+        if (signal?.aborted) throw createCancelError('canceled');
 
         if (isSessionInvalidated() || getSessionGeneration() !== startedGen || normalizeEmailKey(getActiveEmail()) !== startedEmail) {
             return { data: { success: false, data: { emails: [], totalCount: 0, unreadCount: 0 } } };
@@ -1572,12 +1733,31 @@ export const MailProvider = ({ children }) => {
             }));
         } else {
             const [inboxRes, sentRes, draftRes, archiveRes, snoozedRes] = await Promise.all([
-                fetchAllPages((p, l) => mailAPI.getInbox(p, l), 200).catch(() => ({ success: false, emails: [] })),
-                fetchAllPages((p, l) => mailAPI.getSent(p, l), 200).catch(() => ({ success: false, emails: [] })),
-                fetchAllPages((p, l) => mailAPI.getDrafts(p, l), 200).catch(() => ({ success: false, emails: [] })),
-                fetchAllPages((p, l) => mailAPI.getArchive(p, l), 200).catch(() => ({ success: false, emails: [] })),
-                fetchAllPages((p, l) => mailAPI.getSnoozed(p, l), 200).catch(() => ({ success: false, emails: [] }))
+                fetchAllPages((p, l, cfg) => mailAPI.getInbox(p, l, cfg), 200, signal).catch(err => {
+                    if (err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED') throw err;
+                    return { success: false, emails: [], error: err };
+                }),
+                fetchAllPages((p, l, cfg) => mailAPI.getSent(p, l, cfg), 200, signal).catch(err => {
+                    if (err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED') throw err;
+                    return { success: false, emails: [], error: err };
+                }),
+                fetchAllPages((p, l, cfg) => mailAPI.getDrafts(p, l, cfg), 200, signal).catch(err => {
+                    if (err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED') throw err;
+                    return { success: false, emails: [], error: err };
+                }),
+                fetchAllPages((p, l, cfg) => mailAPI.getArchive(p, l, cfg), 200, signal).catch(err => {
+                    if (err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED') throw err;
+                    return { success: false, emails: [], error: err };
+                }),
+                fetchAllPages((p, l, cfg) => mailAPI.getSnoozed(p, l, cfg), 200, signal).catch(err => {
+                    if (err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED') throw err;
+                    return { success: false, emails: [], error: err };
+                })
             ]);
+
+            if (!inboxRes.success && !sentRes.success && !draftRes.success && !archiveRes.success && !snoozedRes.success && !spamRes.success && !starredRes.success && !importantRes.success) {
+                throw backendAll.error || inboxRes.error || new Error('Unable to load All Mail messages.');
+            }
 
             if (inboxRes.success) {
                 mergedEmails.push(...inboxRes.emails.map(e => ({
@@ -1720,8 +1900,9 @@ export const MailProvider = ({ children }) => {
                         if (!lbl?.id) return [];
                         try {
                             const lblRes = await fetchAllPages(
-                                (p, l) => api.get(`${API_ENDPOINTS.MAIL.LABELS}/${lbl.id}?page=${p}&limit=${l}`),
-                                200
+                                (p, l, cfg) => api.get(`${API_ENDPOINTS.MAIL.LABELS}/${lbl.id}?page=${p}&limit=${l}`, cfg),
+                                200,
+                                signal
                             );
                             if (!lblRes.success) return [];
                             return lblRes.emails.map(m => {
@@ -1737,6 +1918,7 @@ export const MailProvider = ({ children }) => {
                                 };
                             });
                         } catch (err) {
+                            if (err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED') throw err;
                             console.warn(`[AllMail] Failed to fetch custom label ${lbl.id}:`, err?.message || err);
                             return [];
                         }
@@ -1810,7 +1992,14 @@ export const MailProvider = ({ children }) => {
                 }
             }
         };
-    }, [user?.email, labels, fetchAllPages, isEmailStarred, isEmailImportant, attachStoredSystemLabels]);
+    }, [activeUserKey, limit, fetchAllPages, isEmailStarred, isEmailImportant, attachStoredSystemLabels]);
+
+    const getStarredWithDraftsRef = useRef(getStarredWithDrafts);
+    getStarredWithDraftsRef.current = getStarredWithDrafts;
+    const fetchAllInboxEmailsRef = useRef(fetchAllInboxEmails);
+    fetchAllInboxEmailsRef.current = fetchAllInboxEmails;
+    const fetchAllMailEmailsRef = useRef(fetchAllMailEmails);
+    fetchAllMailEmailsRef.current = fetchAllMailEmails;
 
     const normalizeAndFilterFolderEmails = useCallback((folder, data, targetPage) => {
         const folderKey = (folder || '').toLowerCase();
@@ -2127,18 +2316,23 @@ export const MailProvider = ({ children }) => {
         return { normalizedEmails, calculatedTotal };
     }, [user, labels, isEmailStarred, isEmailImportant, attachStoredSystemLabels, updateSentEmailLabels]);
 
+    const normalizeAndFilterFolderEmailsRef = useRef(normalizeAndFilterFolderEmails);
+    normalizeAndFilterFolderEmailsRef.current = normalizeAndFilterFolderEmails;
+
     const fetchEmailsSilently = useCallback(async (folder, page = null) => {
         const activeUser = userRef.current;
         if (!activeUser || isAuthRoute() || isSessionInvalidated() || (typeof navigator !== 'undefined' && !navigator.onLine)) return;
         const startedGen = getSessionGeneration();
         const startedEmail = normalizeEmailKey(activeUser?.email || getActiveEmail());
         const folderKey = folder.toLowerCase();
+        const dedupKeyFolder = normalizeFolderKeyForDedup(folderKey);
         const targetPage = (page !== null && page !== undefined) ? page : (currentFolderRef.current.toLowerCase() === folderKey ? currentPageRef.current : 1);
         const startMutVer = getFolderMutationVersion(folderKey);
-        const reqKey = `${startedEmail}_${folderKey}_${targetPage}`;
+        const reqKey = `${startedEmail}_${dedupKeyFolder}_${targetPage}`;
+        const activeReqKey = `${startedEmail}_${dedupKeyFolder}_${targetPage}_${limit}`;
 
-        // Avoid duplicate concurrent silent refreshes for same folder & page
-        if (silentFetchInFlight.current.has(reqKey)) {
+        // Avoid duplicate concurrent refreshes when an explicit or silent fetch is already running for this folder/page
+        if (silentFetchInFlight.current.has(reqKey) || activeFetchInFlight.current.has(activeReqKey)) {
             return;
         }
         silentFetchInFlight.current.add(reqKey);
@@ -2153,13 +2347,13 @@ export const MailProvider = ({ children }) => {
             switch (folderKey) {
                 case 'inbox': res = await mailAPI.getInbox(targetPage, limit, silentReqConfig); break;
                 case 'all-inbox':
-                case 'allinbox': res = await fetchAllInboxEmails(targetPage, limit); break;
+                case 'allinbox': res = await fetchAllInboxEmailsRef.current(targetPage, limit, silentReqConfig); break;
                 case 'all-mail':
-                case 'allmail': res = await fetchAllMailEmails(targetPage, limit); break;
+                case 'allmail': res = await fetchAllMailEmailsRef.current(targetPage, limit, silentReqConfig); break;
                 case 'sent': res = await mailAPI.getSent(targetPage, limit, silentReqConfig); break;
                 case 'draft':
                 case 'drafts': res = await mailAPI.getDrafts(targetPage, limit, silentReqConfig); break;
-                case 'starred': res = await getStarredWithDrafts(targetPage, limit, false); break;
+                case 'starred': res = await getStarredWithDraftsRef.current(targetPage, limit, false, silentReqConfig); break;
                 case 'important': res = await mailAPI.getImportant(targetPage, limit, silentReqConfig); break;
                 case 'trash': res = await mailAPI.getTrash(targetPage, limit, silentReqConfig); break;
                 case 'spam': res = await mailAPI.getSpam(targetPage, limit, silentReqConfig); break;
@@ -2217,8 +2411,9 @@ export const MailProvider = ({ children }) => {
                 return;
             }
             if (res && res.data?.success) {
+                folderFetchedAtRef.current.set(activeReqKey, Date.now());
                 const data = res.data.data || {};
-                const { normalizedEmails, calculatedTotal } = normalizeAndFilterFolderEmails(folder, data, targetPage);
+                const { normalizedEmails, calculatedTotal } = normalizeAndFilterFolderEmailsRef.current(folder, data, targetPage);
                 if (folderKey === 'inbox' && targetPage === 1) {
                     processIncomingInboxEmails(normalizedEmails, targetPage);
                 }
@@ -2265,8 +2460,12 @@ export const MailProvider = ({ children }) => {
                     }));
                 }
 
-                // Only update active screen if it matches the current folder
-                if (currentFolderRef.current.toLowerCase() === folderKey) {
+                // Only update active screen if it matches the current folder & page
+                if (
+                    currentFolderRef.current.toLowerCase() === folderKey &&
+                    Number(currentPageRef.current || 1) === Number(targetPage || 1)
+                ) {
+                    setFetchError(null);
                     setTotalEmails(calculatedTotal);
                     const pendingUids = new Set((pendingUndoDeleteRef.current?.items || []).map(it => String(it.uid)));
                     const filteredScreen = pendingUids.size > 0
@@ -2292,7 +2491,9 @@ export const MailProvider = ({ children }) => {
                 silentFetchAbortControllersRef.current.delete(reqKey);
             }
         }
-    }, [activeUserKey, limit, getFolderMutationVersion, getStarredWithDrafts, fetchAllInboxEmails, fetchAllMailEmails, normalizeAndFilterFolderEmails]);
+    }, [activeUserKey, limit, getFolderMutationVersion]);
+
+    fetchEmailsSilentlyRef.current = fetchEmailsSilently;
 
     const fetchEmails = useCallback(async (folder = currentFolderRef.current, silent = false, page = null, force = false) => {
         const folderKey = (folder || currentFolderRef.current).toLowerCase();
@@ -2302,12 +2503,11 @@ export const MailProvider = ({ children }) => {
             return await fetchLabelEmails(labelId, silent, page, force);
         }
 
+        const prevPage = currentPageRef.current || 1;
         const isFolderChange = currentFolderRef.current.toLowerCase() !== folderKey;
         const targetPage = isFolderChange
             ? (page !== null && page !== undefined ? page : 1)
             : (page !== null && page !== undefined ? page : currentPageRef.current);
-
-        updateCurrentPage(targetPage);
 
         const activeUser = userRef.current;
         if (!activeUser || isAuthRoute() || isSessionInvalidated()) {
@@ -2320,12 +2520,31 @@ export const MailProvider = ({ children }) => {
         }
         const startedGen = getSessionGeneration();
         const startedEmail = normalizeEmailKey(activeUser?.email || getActiveEmail());
+        const dedupKeyFolder = normalizeFolderKeyForDedup(folderKey);
+        const reqKey = `${startedEmail}_${dedupKeyFolder}_${targetPage}_${limit}`;
+        const silentKey = `${startedEmail}_${dedupKeyFolder}_${targetPage}`;
 
         if (force) {
             // Preserve existing cached folder pages until the forced refresh actually succeeds
             setIsRefreshing(true);
             isRefreshingRef.current = true;
+            const existingSilentCtrl = silentFetchAbortControllersRef.current.get(silentKey);
+            if (existingSilentCtrl) {
+                try { existingSilentCtrl.abort(); } catch { }
+            }
         } else if (pagesCache.current[folderKey] && pagesCache.current[folderKey][targetPage]) {
+            if (silent) {
+                // Silent background polls only need fetchEmailsSilently (no redundant state reset / duplicate fetch)
+                return fetchEmailsSilently(folder, targetPage);
+            }
+
+            // Cancel any slow superseded explicit fetch from another folder/page before switching to cache
+            if (activeFolderAbortControllerRef.current) {
+                try { activeFolderAbortControllerRef.current.abort(); } catch { }
+                activeFolderAbortControllerRef.current = null;
+            }
+            updateCurrentPage(targetPage);
+
             // Instant render: if in-memory cache has data for this folder & page, display it immediately!
             let cachedList = pagesCache.current[folderKey][targetPage];
             pruneExpiredSuppressionEntries(recentlyArchivedRef.current);
@@ -2341,18 +2560,23 @@ export const MailProvider = ({ children }) => {
             emailsRef.current = cachedList;
             setEmails(cachedList);
             setTotalEmails(cachedTotal);
+            setFetchError(null);
             setCurrentFolder(folder);
             currentFolderRef.current = folder;
             setLoading(false);
-            fetchEmailsSilently(folder, targetPage);
+            const lastFetchedAt = folderFetchedAtRef.current.get(reqKey) || 0;
+            if (Date.now() - lastFetchedAt >= FOLDER_CACHE_FRESH_MS) {
+                fetchEmailsSilently(folder, targetPage);
+            }
             return;
         }
 
         // Deduplicate concurrent in-flight requests for the exact same account, folder and page
-        const reqKey = `${startedEmail}_${folderKey}_${targetPage}_${limit}`;
         if (!force && activeFetchInFlight.current.has(reqKey)) {
             return activeFetchInFlight.current.get(reqKey);
         }
+
+        updateCurrentPage(targetPage);
 
         let requestController = null;
         let explicitFetchId = null;
@@ -2360,6 +2584,13 @@ export const MailProvider = ({ children }) => {
             // Cancel any superseded explicit folder/page request before dispatching the new one
             if (activeFolderAbortControllerRef.current) {
                 try { activeFolderAbortControllerRef.current.abort(); } catch { }
+            }
+            if (isFolderChange) {
+                silentFetchAbortControllersRef.current.forEach((ctrl, sKey) => {
+                    if (!sKey.includes(`_${folderKey}_`)) {
+                        try { ctrl.abort(); } catch { }
+                    }
+                });
             }
             requestController = typeof AbortController !== 'undefined' ? new AbortController() : null;
             activeFolderAbortControllerRef.current = requestController;
@@ -2390,7 +2621,7 @@ export const MailProvider = ({ children }) => {
                 case 'sent': res = await mailAPI.getSent(targetPage, limit, reqConfig); break;
                 case 'draft':
                 case 'drafts': res = await mailAPI.getDrafts(targetPage, limit, reqConfig); break;
-                case 'starred': res = await getStarredWithDrafts(targetPage, limit, force); break;
+                case 'starred': res = await getStarredWithDraftsRef.current(targetPage, limit, force, reqConfig); break;
                 case 'important': res = await mailAPI.getImportant(targetPage, limit, reqConfig); break;
                 case 'trash': res = await mailAPI.getTrash(targetPage, limit, reqConfig); break;
                 case 'spam': res = await mailAPI.getSpam(targetPage, limit, reqConfig); break;
@@ -2432,12 +2663,12 @@ export const MailProvider = ({ children }) => {
                 }
                 case 'all-inbox':
                 case 'allinbox': {
-                    res = await fetchAllInboxEmails(targetPage, limit);
+                    res = await fetchAllInboxEmailsRef.current(targetPage, limit, reqConfig);
                     break;
                 }
                 case 'all-mail':
                 case 'allmail': {
-                    res = await fetchAllMailEmails(targetPage, limit);
+                    res = await fetchAllMailEmailsRef.current(targetPage, limit, reqConfig);
                     break;
                 }
                 default: res = await mailAPI.getInbox(targetPage, limit, reqConfig);
@@ -2463,8 +2694,9 @@ export const MailProvider = ({ children }) => {
                 }
                 if (res.data?.success) {
                     setFetchError(null);
+                    folderFetchedAtRef.current.set(reqKey, Date.now());
                     const data = res.data.data || {};
-                    const { normalizedEmails, calculatedTotal } = normalizeAndFilterFolderEmails(folder, data, targetPage);
+                    const { normalizedEmails, calculatedTotal } = normalizeAndFilterFolderEmailsRef.current(folder, data, targetPage);
                     if (folderKey === 'inbox' && targetPage === 1) {
                         processIncomingInboxEmails(normalizedEmails, targetPage);
                     }
@@ -2531,8 +2763,14 @@ export const MailProvider = ({ children }) => {
                     return;
                 }
 
-                const errMsg = error?.response?.data?.message || error?.message || 'Failed to load emails';
-                setFetchError(errMsg);
+                if (!isFolderChange && !silent && !force && targetPage !== prevPage && !pagesCache.current[folderKey]?.[targetPage]) {
+                    updateCurrentPage(prevPage);
+                }
+
+                const errMsg = formatMailFetchError(error, 'Failed to load emails');
+                if (emailsRef.current.length === 0) {
+                    setFetchError(errMsg);
+                }
 
                 if (isMailboxAuthError(error)) {
                     console.warn(`Mailbox auth failed for ${folder}:`, errMsg);
@@ -2545,10 +2783,9 @@ export const MailProvider = ({ children }) => {
                     console.warn(`Auth rejection while fetching ${folder}:`, errMsg);
                 } else if (!silent) {
                     console.error(`Failed to fetch ${folder}:`, error);
-                    toast.error(force ? `Failed to refresh ${folder}: ${errMsg}` : errMsg);
+                    toast.error(force ? `Failed to refresh ${folder}: ${errMsg}` : errMsg, { id: `mail-fetch-err-${folderKey}` });
                 }
             } finally {
-                activeFetchInFlight.current.delete(reqKey);
                 if (!silent || force) {
                     if (activeExplicitFetchIdRef.current === explicitFetchId) {
                         if (force) {
@@ -2564,10 +2801,15 @@ export const MailProvider = ({ children }) => {
             }
         };
 
-        const fetchPromise = runFetch();
+        let fetchPromise = null;
+        fetchPromise = runFetch().finally(() => {
+            if (fetchPromise && activeFetchInFlight.current.get(reqKey) === fetchPromise) {
+                activeFetchInFlight.current.delete(reqKey);
+            }
+        });
         activeFetchInFlight.current.set(reqKey, fetchPromise);
         return fetchPromise;
-    }, [activeUserKey, limit, getFolderMutationVersion, updateCurrentPage, fetchEmailsSilently, getStarredWithDrafts, fetchAllInboxEmails, fetchAllMailEmails, invalidateCache, fetchLabelEmails, normalizeAndFilterFolderEmails]);
+    }, [activeUserKey, limit, getFolderMutationVersion, updateCurrentPage, fetchEmailsSilently, fetchLabelEmails]);
 
     // Restore real-time folder emails automatically when network recovers
     useEffect(() => {
@@ -2656,17 +2898,6 @@ export const MailProvider = ({ children }) => {
         }
     }, [activeUserKey, fetchLabels]);
 
-    useEffect(() => {
-        if (!activeUserKey) return;
-        // Stagger background sent warmup so it does not compete with initial Inbox IMAP fetch
-        const timer = setTimeout(() => {
-            if (!isAuthRoute() && !isSessionInvalidated() && currentFolderRef.current?.toLowerCase() !== 'sent' && !pagesCache.current['sent']) {
-                fetchEmailsSilently('sent');
-            }
-        }, 2500);
-        return () => clearTimeout(timer);
-    }, [activeUserKey, fetchEmailsSilently]);
-
     const handlePageChange = useCallback((newPage) => {
         if (currentFolderRef.current.startsWith('label-')) {
             const labelId = currentFolderRef.current.replace('label-', '');
@@ -2676,13 +2907,24 @@ export const MailProvider = ({ children }) => {
         }
     }, [fetchLabelEmails, fetchEmails]);
 
-    // Background auto-polling for new emails and unread counts every 45 seconds (serialized to prevent connection flooding)
+    // Background auto-polling for the currently active folder every 45 seconds (serialized & skipped during active user fetches)
     useEffect(() => {
         if (!activeUserKey) return;
 
         let isSyncing = false;
         const syncAllMailStatus = async () => {
-            if (isSyncing || isAuthRoute() || isSessionInvalidated() || document.hidden || (typeof navigator !== 'undefined' && !navigator.onLine)) return;
+            if (
+                isSyncing ||
+                isRefreshingRef.current ||
+                activeFetchInFlight.current.size > 0 ||
+                activeFolderAbortControllerRef.current != null ||
+                isAuthRoute() ||
+                isSessionInvalidated() ||
+                document.hidden ||
+                (typeof navigator !== 'undefined' && !navigator.onLine)
+            ) {
+                return;
+            }
             const isChatMode = typeof window !== 'undefined' &&
                 (window.location.pathname.startsWith('/colab') ||
                     window.location.pathname.startsWith('/chat') ||
@@ -2697,20 +2939,6 @@ export const MailProvider = ({ children }) => {
                     await fetchLabelEmails(labelId, true, currentPageRef.current);
                 } else {
                     await fetchEmails(cur, true, currentPageRef.current);
-                }
-
-                if (isSessionInvalidated()) return;
-
-                // Keep inbox counts synced sequentially if not currently in inbox
-                if (cur !== 'inbox' && cur !== 'all-inbox' && cur !== 'allinbox') {
-                    await fetchEmailsSilently('inbox');
-                }
-
-                if (isSessionInvalidated()) return;
-
-                // Keep cached All Mail synchronized with newly received/moved emails
-                if (cur !== 'all-mail' && cur !== 'allmail' && (pagesCache.current['all-mail'] || pagesCache.current['allmail'])) {
-                    await fetchEmailsSilently('all-mail');
                 }
 
                 if (isSessionInvalidated()) return;

@@ -67,7 +67,7 @@ const StorageWidget = ({ isDesktopOpen, isExpanded }) => {
   useEffect(() => {
     lastFetchRef.current = 0;
     setStorageData({ used: 0, limit: 1073741824, percentage: 0 });
-    fetchStorage(true);
+    fetchStorage(false);
 
     const handleFocusUpdate = () => {
       fetchStorage(false);

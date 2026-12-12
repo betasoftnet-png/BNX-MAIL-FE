@@ -153,18 +153,48 @@ api.request = function (configOrUrl, maybeConfig) {
         return rawApiRequest(config);
     }
 
+const buildCanonicalGetKey = (config) => {
+    const rawUrl = String(config?.url || '');
+    const [basePath, rawQuery = ''] = rawUrl.split('?');
+    const searchParams = new URLSearchParams(rawQuery);
+    if (config?.params && typeof config.params === 'object') {
+        Object.keys(config.params).forEach((k) => {
+            const val = config.params[k];
+            if (val !== undefined && val !== null) {
+                searchParams.append(k, String(val));
+            }
+        });
+    }
+    const sortedParams = Array.from(searchParams.entries()).sort((a, b) =>
+        a[0] === b[0] ? String(a[1]).localeCompare(String(b[1])) : a[0].localeCompare(b[0])
+    );
+    const canonicalQuery = sortedParams.map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join('&');
+
+    let accountScope = normalizeEmailKey(getActiveEmail());
+    if (!config?._interceptorAuth && hasExplicitAuthHeader(config)) {
+        const rawAuth = typeof config.headers.get === 'function'
+            ? config.headers.get('Authorization')
+            : (config.headers['Authorization'] || config.headers['authorization']);
+        const rawToken = String(rawAuth || '').replace(/^Bearer\s+/i, '').trim();
+        const payload = rawToken ? parseJwt(rawToken) : null;
+        accountScope = normalizeEmailKey(payload?.sub || '') || (rawToken ? `tok:${rawToken.slice(-16)}` : accountScope);
+    }
+
+    const respType = config?.responseType || 'json';
+    return `GET:${basePath}?${canonicalQuery}#${accountScope}#${respType}`;
+};
+
     // Only deduplicate idempotent GET requests
     if (method === 'get' && !config.skipDeduplication) {
-        const activeEmail = getActiveEmail() || '';
-        let paramStr = '';
-        try {
-            paramStr = config.params ? JSON.stringify(config.params) : '';
-        } catch { }
-        const dedupeKey = `GET:${config.url || ''}?${paramStr}#${activeEmail}`;
+        const dedupeKey = buildCanonicalGetKey(config);
         const callerSignal = config.signal || null;
 
-        if (inFlightGetRequests.has(dedupeKey)) {
-            return subscribeWithCallerSignal(inFlightGetRequests.get(dedupeKey), callerSignal);
+        const existingEntry = inFlightGetRequests.get(dedupeKey);
+        if (existingEntry) {
+            if (!existingEntry.controller?.signal?.aborted) {
+                return subscribeWithCallerSignal(existingEntry, callerSignal);
+            }
+            inFlightGetRequests.delete(dedupeKey);
         }
 
         const sharedController = typeof AbortController !== 'undefined' ? new AbortController() : null;
@@ -728,7 +758,8 @@ api.interceptors.request.use(
             config.signal = sessionAbortController.signal;
         }
 
-        if (hasExplicitAuthHeader(config)) {
+        if (!config._interceptorAuth && hasExplicitAuthHeader(config)) {
+            config._requestStartedAt = Date.now();
             return config;
         }
 
@@ -739,11 +770,15 @@ api.interceptors.request.use(
             waitedOnRefresh = true;
             try {
                 const freshToken = await refreshPromise;
+                if (config.signal?.aborted) {
+                    return Promise.reject(new axios.CanceledError('canceled'));
+                }
                 if (getSessionGeneration() !== reqGen || sessionInvalidated) {
                     return Promise.reject(new axios.CanceledError('Session changed or expired before request dispatch'));
                 }
                 if (freshToken) {
                     config._sentToken = freshToken;
+                    config._interceptorAuth = true;
                     config._requestStartedAt = Date.now();
                     setAuthHeader(config, freshToken);
                     return config;
@@ -813,6 +848,10 @@ api.interceptors.request.use(
             }
         }
 
+        if (config.signal?.aborted) {
+            return Promise.reject(new axios.CanceledError('canceled'));
+        }
+
         if (getSessionGeneration() !== reqGen || sessionInvalidated) {
             const abortErr = new axios.CanceledError('Account changed or session expired before request dispatch');
             abortErr.isSessionExpired = sessionInvalidated;
@@ -821,6 +860,7 @@ api.interceptors.request.use(
 
         if (token) {
             config._sentToken = token;
+            config._interceptorAuth = true;
             setAuthHeader(config, token);
         }
         if (typeof FormData !== 'undefined' && config.data instanceof FormData && config.headers) {
@@ -863,17 +903,28 @@ api.interceptors.response.use(
             return Promise.reject(error);
         }
 
-        // Bounded retries with exponential backoff for eligible GET requests encountering timeouts, HTTP/2 drops, network resets, or 502/503/504
+        // Bounded retries with exponential backoff and jitter for eligible idempotent GET requests
+        // encountering timeouts, HTTP/2 ping/stream drops, network resets, or 502/503/504
         const status = error.response?.status;
-        const isTimeout = error.code === 'ECONNABORTED' || (typeof error.message === 'string' && error.message.toLowerCase().includes('timeout'));
+        const errMsg = typeof error.message === 'string' ? error.message : '';
+        const errCode = String(error.code || '').toUpperCase();
+        const isTimeout = errCode === 'ECONNABORTED' || errCode === 'ETIMEDOUT' || errMsg.toLowerCase().includes('timeout');
         const isNetworkOrHttp2Error = (!isTimeout && !error.response) ||
-            error.code === 'ERR_NETWORK' ||
-            (typeof error.message === 'string' && (
-                error.message.includes('Network Error') ||
-                error.message.includes('ERR_HTTP2_PING_FAILED') ||
-                error.message.includes('ERR_TIMED_OUT') ||
-                error.message.includes('ERR_CONNECTION_RESET')
-            ));
+            errCode === 'ERR_NETWORK' ||
+            errCode === 'ECONNRESET' ||
+            errCode === 'ECONNREFUSED' ||
+            (
+                errMsg.includes('Network Error') ||
+                errMsg.includes('Failed to fetch') ||
+                errMsg.includes('ERR_HTTP2_PING_FAILED') ||
+                errMsg.includes('ERR_HTTP2_PROTOCOL_ERROR') ||
+                errMsg.includes('ERR_HTTP2_RST_STREAM') ||
+                errMsg.includes('ERR_HTTP2_SERVER_REFUSED_STREAM') ||
+                errMsg.includes('ERR_TIMED_OUT') ||
+                errMsg.includes('ERR_CONNECTION_RESET') ||
+                errMsg.includes('ERR_CONNECTION_CLOSED') ||
+                errMsg.includes('ERR_CONNECTION_ABORTED')
+            );
         const isServerUnavailable = status === 502 || status === 503 || status === 504;
 
         const elapsedMs = originalRequest?._requestStartedAt ? (Date.now() - originalRequest._requestStartedAt) : 0;
@@ -885,20 +936,27 @@ api.interceptors.response.use(
             if (retryCount < maxRetries) {
                 originalRequest._retryCount = retryCount + 1;
                 originalRequest.skipDeduplication = true;
-                const baseDelay = 500 * Math.pow(3, retryCount);
-                const jitter = Math.floor(Math.random() * 200);
-                const delayMs = Math.min(baseDelay + jitter, 2500);
+                const baseDelay = 750 * Math.pow(2, retryCount);
+                const jitter = Math.floor(Math.random() * 450);
+                const delayMs = Math.min(baseDelay + jitter, 3000);
                 await new Promise(resolve => setTimeout(resolve, delayMs));
 
                 if (sessionInvalidated || originalRequest.signal?.aborted || (originalRequest._sessionGeneration !== undefined && originalRequest._sessionGeneration !== getSessionGeneration())) {
                     return Promise.reject(new axios.CanceledError('Session invalidated or canceled during retry backoff'));
                 }
+                if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+                    const offlineErr = new Error('Network connection is offline');
+                    offlineErr.code = 'ERR_NETWORK_OFFLINE';
+                    return Promise.reject(offlineErr);
+                }
 
                 const freshToken = getAccessToken();
-                if (freshToken) {
+                if (freshToken && (originalRequest._interceptorAuth || !hasExplicitAuthHeader(originalRequest))) {
                     originalRequest._sentToken = freshToken;
+                    originalRequest._interceptorAuth = true;
                     setAuthHeader(originalRequest, freshToken);
                 }
+                originalRequest._requestStartedAt = Date.now();
                 return rawApiRequest(originalRequest);
             }
         }
@@ -965,18 +1023,24 @@ api.interceptors.response.use(
                 return Promise.reject(error);
             }
 
+            if (originalRequest?.signal?.aborted) {
+                return Promise.reject(new axios.CanceledError('canceled'));
+            }
+
             // If a refresh is already in progress, queue this request to be retried once with the new token
             if (refreshPromise || isRefreshing) {
                 return new Promise((resolve, reject) => {
                     failedQueue.push({ resolve, reject });
                 })
                     .then((newToken) => {
-                        if (sessionInvalidated || (originalRequest._sessionGeneration !== undefined && originalRequest._sessionGeneration !== getSessionGeneration())) {
+                        if (originalRequest.signal?.aborted || sessionInvalidated || (originalRequest._sessionGeneration !== undefined && originalRequest._sessionGeneration !== getSessionGeneration())) {
                             return Promise.reject(new axios.CanceledError('Session changed or expired while queued'));
                         }
                         originalRequest._retry = true;
                         originalRequest.skipDeduplication = true;
                         originalRequest._sentToken = newToken;
+                        originalRequest._interceptorAuth = true;
+                        originalRequest._requestStartedAt = Date.now();
                         setAuthHeader(originalRequest, newToken);
                         return rawApiRequest(originalRequest);
                     })
@@ -990,10 +1054,12 @@ api.interceptors.response.use(
 
             try {
                 const newToken = await refreshAccessToken(originalRequest._sentToken);
-                if (sessionInvalidated || (originalRequest._sessionGeneration !== undefined && originalRequest._sessionGeneration !== getSessionGeneration())) {
+                if (originalRequest.signal?.aborted || sessionInvalidated || (originalRequest._sessionGeneration !== undefined && originalRequest._sessionGeneration !== getSessionGeneration())) {
                     return Promise.reject(new axios.CanceledError('Session changed or expired during refresh'));
                 }
                 originalRequest._sentToken = newToken;
+                originalRequest._interceptorAuth = true;
+                originalRequest._requestStartedAt = Date.now();
                 setAuthHeader(originalRequest, newToken);
                 return rawApiRequest(originalRequest);
             } catch (refreshError) {

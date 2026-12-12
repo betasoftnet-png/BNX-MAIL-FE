@@ -17,7 +17,7 @@ const Spam = ({ searchQuery }) => {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const { theme, readingPaneMode } = useTheme();
-  const { emails, loading, isRefreshing, fetchEmails, refreshEmails, handleToggleStar, handleMoveToTrash, handleArchive, handleSnooze, handleApplyLabel, handleMarkRead, openCompose, matchesDateFilter } = useMail();
+  const { emails, loading, isRefreshing, fetchError, fetchEmails, refreshEmails, handleToggleStar, handleMoveToTrash, handleArchive, handleSnooze, handleApplyLabel, handleMarkRead, openCompose, matchesDateFilter } = useMail();
   const [selectedEmailUid, setSelectedEmailUid] = useState(null);
   const [selectedEmailOverride, setSelectedEmailOverride] = useState(null);
   const [isDeletingAll, setIsDeletingAll] = useState(false);
@@ -219,7 +219,7 @@ const Spam = ({ searchQuery }) => {
 
   const listComponent = (
     <div className="flex-1 flex flex-col overflow-hidden">
-      {uniqueEmails.length === 0 ? (
+      {uniqueEmails.length === 0 && !fetchError ? (
         <div className="flex flex-col items-center justify-center min-h-[50vh] text-center px-4">
           <MdReport size={52} className="text-gray-300 dark:text-gray-600 mb-4 opacity-50" />
           <p

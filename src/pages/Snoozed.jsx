@@ -22,6 +22,7 @@ const Snoozed = ({ searchQuery }) => {
     emails,
     loading,
     isRefreshing,
+    fetchError,
     totalEmails,
     dateFilter,
     fetchEmails,
@@ -229,7 +230,7 @@ const Snoozed = ({ searchQuery }) => {
 
   const listComponent = (
     <div className="flex-1 flex flex-col overflow-hidden ">
-      {visibleEmails.length === 0 ? (
+      {visibleEmails.length === 0 && !fetchError ? (
         <div className="flex flex-col items-center justify-center min-h-[50vh] text-center px-4">
           <MdAccessTime className="text-5xl mb-4 text-blue-500 opacity-50" />
           <p

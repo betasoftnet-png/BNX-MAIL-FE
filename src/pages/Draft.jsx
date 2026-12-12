@@ -16,7 +16,7 @@ const Draft = ({ searchQuery }) => {
   const navigate = useNavigate();
   const location = useLocation();
   const { theme, readingPaneMode } = useTheme();
-  const { emails, loading, isRefreshing, fetchEmails, refreshEmails, handleToggleStar, handleMoveToTrash, handleApplyLabel, handleArchive, handleSnooze, openCompose, matchesDateFilter } = useMail();
+  const { emails, loading, isRefreshing, fetchError, fetchEmails, refreshEmails, handleToggleStar, handleMoveToTrash, handleApplyLabel, handleArchive, handleSnooze, openCompose, matchesDateFilter } = useMail();
   const [selectedEmailUid, setSelectedEmailUid] = useState(null);
   const selectedEmail = emails.find((e) => String(e.uid) === String(selectedEmailUid));
 
@@ -172,7 +172,7 @@ const handleReply = (email) => {
 
   const listComponent = (
     <div className="flex-1 flex flex-col overflow-hidden">
-{emails.length === 0 ? (
+{emails.length === 0 && !fetchError ? (
               <div className="flex flex-col items-center justify-center min-h-[50vh] text-center px-4">
                 <span className="text-5xl mb-3">📝</span>
                 <p
